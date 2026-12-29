@@ -15,6 +15,7 @@ import streamlit as st
 from bready_simulator import (
     DEFAULT_BANDS, GROUPINGS, PILLAR_NAMES, TOPIC_SHEETS, BReadyModel, Scenario,
 )
+from raw_variables import RawVariables
 
 st.set_page_config(page_title="B-READY Simulator", layout="wide")
 
@@ -22,6 +23,7 @@ SCORES_DEFAULT = "01_B-READY-2025-PILLAR-TOPIC-SCORES.xlsx"
 ANSWERS_DEFAULT = "02_B-READY-2025-EconomyAnswer.xlsx"
 MAXIMA_DEFAULT = "bready_2025_indicator_maxima.csv"
 REGIONS_DEFAULT = "regions.csv"
+RULES_DEFAULT = "raw_rules.json"
 
 # chart colours (categorical slots 1-2, text and recessive ink)
 C_COUNTRY, C_GROUP, C_MUTED, C_RULE = "#2a78d6", "#eb6834", "#c9c8c2", "#52514e"
@@ -34,6 +36,12 @@ def load_model(scores: str, answers: str | None, maxima: str | None):
     if os.path.exists(REGIONS_DEFAULT):
         m.load_regions(REGIONS_DEFAULT)
     return m
+
+
+@st.cache_resource(show_spinner="Linking raw variables to scores...")
+def load_raw(_model, key: str):
+    """Raw-variable engine. `key` only tells the cache which files the model was built from."""
+    return RawVariables(_model, RULES_DEFAULT)
 
 
 # --------------------------------------------------------------- sidebar
@@ -98,8 +106,8 @@ c2.metric("Rating", base_row.rating)
 c3.metric("Global rank", f"{int(base_row['rank'])} / {len(lt)}")
 c4.metric("Topics", len(TOPIC_SHEETS))
 
-tab_rank, tab_sim, tab_bench, tab_reg, tab_gap, tab_data = st.tabs(
-    ["League table", "Policy simulator", "Benchmarking", "Regions", "Gap analysis", "Data"])
+tab_rank, tab_raw, tab_sim, tab_bench, tab_reg, tab_gap, tab_data = st.tabs(
+    ["League table", "Raw variables", "Policy simulator", "Benchmarking", "Regions", "Gap analysis", "Data"])
 
 # --------------------------------------------------------------- league
 with tab_rank:
@@ -107,6 +115,138 @@ with tab_rank:
     st.dataframe(lt, use_container_width=True, height=460)
     st.bar_chart(model.topic_scores(pw).loc[country].sort_values())
     st.caption(f"{country} -- score by topic.")
+
+# --------------------------------------------------------------- raw variables
+def show_value(x) -> str:
+    """Readable form of a raw answer."""
+    s = str(x)
+    if s.lower().startswith("skip logic"):
+        return "Not asked"
+    if s == "-777":
+        return "No data"
+    if "Logic: " in s:                      # "Calculate median; 50% Skip Logic: 30"
+        s = s.split("Logic: ")[-1]
+    try:
+        return f"{float(s):,.2f}".rstrip("0").rstrip(".")
+    except ValueError:
+        return s
+
+
+def reset_raw() -> None:
+    for k in [k for k in st.session_state if str(k).startswith(("rawstore", "rawpick_", "rawval_"))]:
+        del st.session_state[k]
+
+
+with tab_raw:
+    st.subheader("Change a raw variable, see the score")
+    if not (model.maxima_path and model.answers_path and os.path.exists(RULES_DEFAULT)):
+        st.warning(f"This tab needs the answers workbook, the maxima CSV and `{RULES_DEFAULT}`.")
+    else:
+        raw = load_raw(model, f"{scores_path}|{answers_path}|{maxima_path}")
+        cov = raw.coverage(country)
+        st.caption(
+            "Type real values (days, costs, tax rates) or change a yes/no answer. You can combine "
+            f"changes from several topics. {int(cov.connected.sum())} of {int(cov.indicators.sum())} "
+            f"indicators are connected for {country}.")
+
+        store = st.session_state.setdefault("rawstore", {}).setdefault(country, {})   # {code: new value}
+        rtopic = st.selectbox("Topic", list(TOPIC_SHEETS), key="raw_topic",
+                              index=list(TOPIC_SHEETS).index("Taxation"))
+        tbl = raw.table(country, rtopic).set_index("code")
+
+        def raw_name(code: str) -> str:
+            r = tbl.loc[code]
+            # short sub-questions ("Road freight") mean nothing without their indicator
+            return r.variable if len(r.variable) > 60 else f"{r.variable} [{r.indicator}]"
+
+        picks_raw = st.multiselect(
+            "Raw variables (biggest possible gain first)", list(tbl.index),
+            default=[v for v in store if v in tbl.index], key=f"rawpick_{country}_{rtopic}",
+            format_func=lambda v: f"{raw_name(v)} (today: {show_value(tbl.at[v, 'today'])})")
+        for v in [v for v in store if v in tbl.index and v not in picks_raw]:
+            del store[v]
+
+        for v in picks_raw:
+            r = tbl.loc[v]
+            now = show_value(r.today)
+            if r.type == "number":
+                try:
+                    start = float(now.replace(",", ""))
+                except ValueError:
+                    start = 0.0
+                hint = (f"Today: {now}. Full points at {r['full points at']:,.4g}, "
+                        f"zero points at {r['zero points at']:,.4g}.")
+                if r.grouped:
+                    hint += " Scored together with the other values of the same indicator."
+                val = st.number_input(raw_name(v), min_value=0.0, value=float(store.get(v, start)),
+                                      key=f"rawval_{country}_{v}")
+                st.caption(hint)
+                changed = abs(val - start) > 1e-9
+            else:
+                opts = ["(no change)"] + [o for o in raw.avars[v]["options"] if o != r.today]
+                val = st.selectbox(raw_name(v), opts, key=f"rawval_{country}_{v}",
+                                   index=opts.index(store[v]) if store.get(v) in opts else 0)
+                note = f"Today: {now}."
+                if now == "Not asked":
+                    note += " It was skipped because of an earlier answer, so that answer must change too."
+                if r.check == "data":
+                    note += " Link found from the data: check it in the handbook before client use."
+                st.caption(note)
+                changed = val != "(no change)"
+            if changed:
+                store[v] = val
+            else:
+                store.pop(v, None)
+
+        if not store:
+            st.info("Pick a raw variable and change its value.")
+        else:
+            rows = raw.new_points(country, store)
+            r = model.simulate(raw.scenario(country, store), bands=bands, **WKW)
+            d1, d2, d3 = st.columns(3)
+            d1.metric("Composite", f"{r['simulated_score']:.2f}", f"{r['delta']:+.2f}")
+            d2.metric("Rating", r["simulated_rating"],
+                      "unchanged" if r["simulated_rating"] == r["baseline_rating"]
+                      else f"from {r['baseline_rating']}", delta_color="off")
+            d3.metric("Global rank", r["simulated_rank"],
+                      f"{r['rank_change']:+d}" if r["rank_change"] else "unchanged",
+                      delta_color="normal" if r["rank_change"] else "off")
+
+            st.markdown("**1. Raw variable**")
+            names = {**raw.nvars, **raw.avars}
+            st.dataframe(pd.DataFrame([{
+                "raw variable": names[v]["text"], "today": show_value(raw.values[country].get(v)),
+                "new": show_value(x)} for v, x in store.items()]),
+                use_container_width=True, hide_index=True)
+            st.markdown("**2. Indicator points**")
+            st.dataframe(pd.DataFrame([{
+                "topic": x["topic"], "pillar": f"P{x['pillar']}", "indicator": x["indicator"],
+                "today": round(x["today"], 2), "new": round(x["new"], 2),
+                "change": round(x["new"] - x["today"], 2), "maximum": round(x["maximum"], 2)}
+                for x in rows]), use_container_width=True, hide_index=True)
+            if len(r["pillars"]):
+                st.markdown("**3. Pillar scores**")
+                st.dataframe(r["pillars"], use_container_width=True, hide_index=True)
+                st.markdown("**4. Topic scores**")
+                st.dataframe(r["topics"][r["topics"].delta.abs() > 1e-9], use_container_width=True)
+            else:
+                st.info("These changes do not move any points: the value stays above the full-points or "
+                        "below the zero-points cut-off, or another answer has to change with it.")
+            st.button("Clear all changes", on_click=reset_raw)
+            st.caption("The step from raw variable to score is a calculation. How far a law would move the "
+                       "raw variable is your assumption. Cut-offs were recovered from the 2025 data and are "
+                       "not published by the World Bank.")
+
+        with st.expander(f"All raw variables you can change in {rtopic}"):
+            show = tbl.reset_index()[["variable", "indicator", "pillar", "today", "best", "zero points at",
+                                      "full points at", "overall gain", "source"]].copy()
+            show["today"] = show["today"].map(show_value)
+            show["best"] = show["best"].map(lambda x: "" if x is None or x != x else show_value(x))
+            st.dataframe(show, use_container_width=True, hide_index=True)
+            st.caption("Overall gain = composite points (equal weights) if only this variable moves to its best value.")
+        with st.expander("How much is connected"):
+            st.dataframe(cov.assign(share=(cov.share * 100).round(0)).rename(columns={"share": "share, %"}),
+                         use_container_width=True, hide_index=True)
 
 # --------------------------------------------------------------- simulator
 with tab_sim:
