@@ -35,10 +35,13 @@ pillar --weighted mean--> topic
 topic  --weighted mean--> composite (0-100)
 ```
 
-Verified on load: reconstructing each of the 30 topic-pillars from its
-indicator columns reproduces the published pillar score to ~1e-14. Because
-the tree is additive, a reform simulation is exact arithmetic — not a
-regression, not a forecast.
+Verified on load: every published subcategory, category, pillar and topic score
+is rebuilt from the indicators (largest difference 1e-13). The arithmetic is
+exact. Equal weights across the ten topics are a choice of this tool: the World
+Bank publishes no overall score per economy.
+
+**Rank range** (header and league table): 5th-95th percentile of the rank over
+5,000 random weight sets around equal weights. Show it whenever you show a rank.
 
 ## Ceilings, and why this matters
 
@@ -47,29 +50,43 @@ landlocked/island trade rules). The workbook does not publish them; the 101
 economy profile PDFs do. With the maxima CSV loaded:
 
 - **ceiling** — the economy's own maximum per indicator (`model.ceiling()`).
-  If the economy already earns more than the printed maximum (8 profile
-  cells), the earned value is used.
+  Printed maxima that are wrong (67 cells in 23 economies) are corrected in
+  `bready_data_loader.py`.
 - **not applicable** — indicators with a maximum of 0 for that economy are
   hidden from the simulator and gap report (`model.is_na()`).
 - **frontier** — best value across the 101 economies, kept for reference only.
   Without the CSV the model falls back to it.
 
-## Raw variables
+## Raw variables (rules version 6, audited 29 Dec 2026)
 
 The "Raw variables" tab goes one step further down: the user types a real value
 (days, cost, tax rate) or changes an answer, and the chain
 raw variable -> indicator -> pillar -> topic -> composite is recalculated.
 
-- The World Bank does not publish the cut-offs. `raw_rules.json` holds the ones
-  recovered from the 2025 answers and scores.
+- **Answer rules** (753 indicators) are written from the scoring tables in the
+  Methodology Handbook (2nd edition). The data only test them.
+- **Number rules** (95 indicators): cut-offs are recovered from the 2025 data and
+  checked against the 5th/95th percentiles the handbook prescribes. Trade time and
+  cost cut-offs differ for coastal, island and landlocked economies.
+- **How answers count:** even split = half, tied answers = median, "50% Skip Logic"
+  = half, not asked = 0.
+- **Follow-up questions** move with their first question (217 links).
 - A rule is only used for an economy if it reproduces that economy's published
-  score (within 2% of the indicator's maximum). About 87-90% of indicators are
-  connected per economy. Most gaps are in International Trade.
-- Rules marked "check it in the handbook" were found from the data and are not
-  yet confirmed against the handbook text.
-- Costs are scored as % of income per person. The income figures are backed out
-  from the published cost scores, not taken from an official source.
-- Other economies and all cut-offs stay fixed at 2025 values.
+  score (within 2% of the indicator's maximum): 98.7-99.5% of indicators per economy.
+
+Not connected: minimum wage level (needs GDP per capita), credit history data,
+VAT refund in practice, green procurement incentives (part of the questions is not
+published), market structure. Two "number of cases" indicators carry no points.
+
+Known limits:
+
+- Income per person (used for costs) is backed out from published cost scores, not
+  taken from an official source. Replace it with World Bank figures before client use.
+- 27% of the possible single-answer changes have no real economy with the same
+  answers in 2025. They rest on the handbook table alone.
+- In the World Bank workbook the score columns "Electronic Contracts" and
+  "Electronic Signatures" (Trade) appear to be swapped. Same weight, so no effect.
+- Other economies and all cut-offs stay at their 2025 values.
 
 Check: `python raw_variables.py`
 

@@ -90,21 +90,37 @@ else:
 st.title("B-READY 2025 -- Custom Index & Policy Impact Simulator")
 st.caption(
     "The World Bank publishes no single overall economy score. This tool builds one, "
-    "then simulates how indicator-level reforms move it. Underlying hierarchy is additive, "
-    "so every simulated change is exact arithmetic."
+    "then simulates how reforms move it. The step from an answer to a score follows the World Bank's "
+    "scoring tables. How far a law would really change an answer, a time or a cost is your assumption."
 )
 
 worst = model.verification.max_abs_error.max()
-st.success(f"Additivity verified across all 30 topic-pillars. Worst reconstruction error: {worst:.1e}")
+(st.success if worst < 1e-6 else st.error)(
+    f"Published subcategories, categories, pillars and topics rebuilt from the indicators. Largest difference: {worst:.1e}")
 
+if sum(tw.values()) == 0:
+    st.sidebar.error("All topic weights are 0. Equal weights are used.")
+    WKW["topic_weights"] = tw = {t: 0.1 for t in TOPIC_SHEETS}
+
+
+@st.cache_data(show_spinner=False)
+def rank_ranges(_model, key: str):
+    return _model.rank_range()
+
+
+rr = rank_ranges(model, f"{scores_path}|{maxima_path}")
 lt = model.league_table(bands=bands, **WKW)
+lt["quintile"] = ((lt["rank"] - 1) * 5 // len(lt) + 1)
+lt["rank range"] = [f"{int(rr.at[e, 'low'])}-{int(rr.at[e, 'high'])}" for e in lt.index]
 base_row = lt.loc[country]
 
 c1, c2, c3, c4 = st.columns(4)
 c1.metric("Composite score", f"{base_row.composite:.2f}")
 c2.metric("Rating", base_row.rating)
 c3.metric("Global rank", f"{int(base_row['rank'])} / {len(lt)}")
-c4.metric("Topics", len(TOPIC_SHEETS))
+c4.metric("Rank range", base_row["rank range"],
+          help="Rank in 90% of 5,000 random but reasonable weight sets (topic weights about 5-15% each, "
+               "pillar weights about 20-48% each). A narrow range means the rank does not depend much on the weights.")
 
 tab_rank, tab_raw, tab_sim, tab_bench, tab_reg, tab_gap, tab_data = st.tabs(
     ["League table", "Raw variables", "Policy simulator", "Benchmarking", "Regions", "Gap analysis", "Data"])
@@ -112,9 +128,12 @@ tab_rank, tab_raw, tab_sim, tab_bench, tab_reg, tab_gap, tab_data = st.tabs(
 # --------------------------------------------------------------- league
 with tab_rank:
     st.subheader("Implied global ranking")
-    st.dataframe(lt, use_container_width=True, height=460)
+    st.dataframe(lt, width="stretch", height=460)
     st.bar_chart(model.topic_scores(pw).loc[country].sort_values())
     st.caption(f"{country} -- score by topic.")
+    st.caption("Rank and rating are ours, not the World Bank's: the World Bank publishes pillar and topic scores and "
+               "quintiles, and avoids an overall ranking. Read the rank together with its range. The rating letters use "
+               "cut-offs chosen in this tool and are not credit ratings.")
 
 # --------------------------------------------------------------- raw variables
 def show_value(x) -> str:
@@ -133,7 +152,7 @@ def show_value(x) -> str:
 
 
 def reset_raw() -> None:
-    for k in [k for k in st.session_state if str(k).startswith(("rawstore", "rawpick_", "rawval_"))]:
+    for k in [k for k in st.session_state if str(k).startswith(("rawstore", "rawpick_", "rawval_", "rawnone_"))]:
         del st.session_state[k]
 
 
@@ -159,6 +178,13 @@ with tab_raw:
             # short sub-questions ("Road freight") mean nothing without their indicator
             return r.variable if len(r.variable) > 60 else f"{r.variable} [{r.indicator}]"
 
+        def limit_text(pairs) -> str:
+            """Cut-offs in words, for every score that uses this number."""
+            out = []
+            for z, f in pairs[:3]:
+                out.append(f"full points at {f:,.4g}" + (f", zero points at {z:,.4g}" if z is not None else " (cut-off)"))
+            return "; ".join(out)
+
         picks_raw = st.multiselect(
             "Raw variables (biggest possible gain first)", list(tbl.index),
             default=[v for v in store if v in tbl.index], key=f"rawpick_{country}_{rtopic}",
@@ -174,23 +200,31 @@ with tab_raw:
                     start = float(now.replace(",", ""))
                 except ValueError:
                     start = 0.0
-                hint = (f"Today: {now}. Full points at {r['full points at']:,.4g}, "
-                        f"zero points at {r['zero points at']:,.4g}.")
-                if r.grouped:
-                    hint += " Scored together with the other values of the same indicator."
-                val = st.number_input(raw_name(v), min_value=0.0, value=float(store.get(v, start)),
-                                      key=f"rawval_{country}_{v}")
-                st.caption(hint)
-                changed = abs(val - start) > 1e-9
+                pct = r.type == "number" and v.startswith(("tax7", "tax8", "disp", "in2", "tr19", "tr26"))
+                absent = st.checkbox(f"No such rule or practice: {raw_name(v)[:80]}", key=f"rawnone_{country}_{v}",
+                                     value=store.get(v) == "Skip Logic") if v in raw.can_be_absent else False
+                val = st.number_input(raw_name(v), min_value=0.0, max_value=100.0 if pct else None,
+                                      value=float(store[v]) if isinstance(store.get(v), (int, float)) else start,
+                                      key=f"rawval_{country}_{v}", disabled=absent)
+                st.caption(f"Today: {now}. Scoring: {limit_text(r['limits'])}.")
+                lo, hi = raw.observed(v)
+                if not absent and not lo <= val <= hi:
+                    st.warning(f"Outside what any of the 101 economies reports ({lo:,.4g} to {hi:,.4g}).")
+                changed = absent != (now == "Not asked") if absent else abs(val - start) > 1e-9
+                if absent:
+                    val = "Skip Logic"
             else:
                 opts = ["(no change)"] + [o for o in raw.avars[v]["options"] if o != r.today]
                 val = st.selectbox(raw_name(v), opts, key=f"rawval_{country}_{v}",
                                    index=opts.index(store[v]) if store.get(v) in opts else 0)
                 note = f"Today: {now}."
                 if now == "Not asked":
-                    note += " It was skipped because of an earlier answer, so that answer must change too."
-                if r.check == "data":
-                    note += " Link found from the data: check it in the handbook before client use."
+                    note += (" It was skipped because of an earlier answer. That answer is changed for you."
+                             if r["first question"] else
+                             " It was skipped because of a condition the World Bank does not publish, so treat a change here with care.")
+                if len(r["together with"]):
+                    also = "; ".join(f"{raw.avars[x]['text'][:90]} (code {x})" for x in r["together with"])
+                    note += f" Earns points only if these also change: {also}."
                 st.caption(note)
                 changed = val != "(no change)"
             if changed:
@@ -201,6 +235,9 @@ with tab_raw:
         if not store:
             st.info("Pick a raw variable and change its value.")
         else:
+            full_changes, notes = raw.complete(country, store)
+            for n_ in notes:
+                st.info(n_)
             rows = raw.new_points(country, store)
             r = model.simulate(raw.scenario(country, store), bands=bands, **WKW)
             d1, d2, d3 = st.columns(3)
@@ -213,40 +250,43 @@ with tab_raw:
                       delta_color="normal" if r["rank_change"] else "off")
 
             st.markdown("**1. Raw variable**")
-            names = {**raw.nvars, **raw.avars}
+            names = {**raw.avars, **raw.nvars}
             st.dataframe(pd.DataFrame([{
-                "raw variable": names[v]["text"], "today": show_value(raw.values[country].get(v)),
-                "new": show_value(x)} for v, x in store.items()]),
-                use_container_width=True, hide_index=True)
+                "raw variable": names.get(v, {"text": v})["text"], "today": show_value(raw.values[country].get(v)),
+                "new": show_value(x)} for v, x in full_changes.items()]),
+                width="stretch", hide_index=True)
             st.markdown("**2. Indicator points**")
             st.dataframe(pd.DataFrame([{
                 "topic": x["topic"], "pillar": f"P{x['pillar']}", "indicator": x["indicator"],
                 "today": round(x["today"], 2), "new": round(x["new"], 2),
                 "change": round(x["new"] - x["today"], 2), "maximum": round(x["maximum"], 2)}
-                for x in rows]), use_container_width=True, hide_index=True)
+                for x in rows]), width="stretch", hide_index=True)
             if len(r["pillars"]):
                 st.markdown("**3. Pillar scores**")
-                st.dataframe(r["pillars"], use_container_width=True, hide_index=True)
+                st.dataframe(r["pillars"], width="stretch", hide_index=True)
                 st.markdown("**4. Topic scores**")
-                st.dataframe(r["topics"][r["topics"].delta.abs() > 1e-9], use_container_width=True)
+                st.dataframe(r["topics"][r["topics"].delta.abs() > 1e-9], width="stretch")
             else:
                 st.info("These changes do not move any points: the value stays above the full-points or "
                         "below the zero-points cut-off, or another answer has to change with it.")
             st.button("Clear all changes", on_click=reset_raw)
-            st.caption("The step from raw variable to score is a calculation. How far a law would move the "
-                       "raw variable is your assumption. Cut-offs were recovered from the 2025 data and are "
-                       "not published by the World Bank.")
+            st.caption("The step from raw variable to score is a calculation. How far a law would move the raw variable "
+                       "is your assumption. Yes/no rules follow the handbook scoring tables. Cut-offs for numbers were "
+                       "recovered from the 2025 data. Other economies and all cut-offs stay at their 2025 values. "
+                       "Survey-based values (Pillar 3) are collected about once in three years, so a reform can take "
+                       "that long to show.")
 
         with st.expander(f"All raw variables you can change in {rtopic}"):
             show = tbl.reset_index()[["variable", "indicator", "pillar", "today", "best", "zero points at",
-                                      "full points at", "overall gain", "source"]].copy()
+                                      "full points at", "overall gain", "together with", "source", "code"]].copy()
+            show["together with"] = show["together with"].map(", ".join)
             show["today"] = show["today"].map(show_value)
             show["best"] = show["best"].map(lambda x: "" if x is None or x != x else show_value(x))
-            st.dataframe(show, use_container_width=True, hide_index=True)
-            st.caption("Overall gain = composite points (equal weights) if only this variable moves to its best value.")
+            st.dataframe(show, width="stretch", hide_index=True)
+            st.caption("Overall gain = composite points (equal weights) if only this variable moves to its best value. If 'together with' lists codes, the gain needs all of them.")
         with st.expander("How much is connected"):
             st.dataframe(cov.assign(share=(cov.share * 100).round(0)).rename(columns={"share": "share, %"}),
-                         use_container_width=True, hide_index=True)
+                         width="stretch", hide_index=True)
 
 # --------------------------------------------------------------- simulator
 with tab_sim:
@@ -302,10 +342,10 @@ with tab_sim:
                   f"{r['rank_change']:+d}" if r["rank_change"] else "unchanged")
 
         st.markdown("**Pillar effect**")
-        st.dataframe(r["pillars"], use_container_width=True, hide_index=True)
+        st.dataframe(r["pillars"], width="stretch", hide_index=True)
         st.markdown("**Topic effect**")
         st.dataframe(r["topics"][r["topics"].delta.abs() > 1e-9],
-                     use_container_width=True)
+                     width="stretch")
         st.caption(
             "Pillar 3 (Operational Efficiency) comes from firm surveys and administrative "
             "outcomes. Moving it requires delivery, not drafting -- treat any Pillar 3 "
@@ -320,9 +360,9 @@ with tab_bench:
     chosen = st.multiselect("Economies", model.economies, default=default_peers)
     if chosen:
         st.dataframe(model.benchmark(chosen, bands=bands, **WKW),
-                     use_container_width=True)
+                     width="stretch")
     st.markdown("**Immediate neighbours in the table**")
-    st.dataframe(model.peers(country, 5, bands=bands, **WKW), use_container_width=True)
+    st.dataframe(model.peers(country, 5, bands=bands, **WKW), width="stretch")
 
 # --------------------------------------------------------------- regions
 with tab_reg:
@@ -352,7 +392,7 @@ with tab_reg:
             + rule.mark_text(align="left", dx=4, dy=-6, color=C_RULE, fontWeight="bold")
             .encode(x="x:Q", y=alt.value(0), text="t:N"))
     st.altair_chart((chart + text + rule).properties(height=max(180, 44 * len(bars))),
-                    use_container_width=True)
+                    width="stretch")
     st.caption(f"Blue = group(s) {country} belongs to. Dashed line = {country}'s own composite. "
                "Averages are simple means of the member economies.")
 
@@ -381,7 +421,7 @@ with tab_reg:
                      alt.Tooltip("score:Q", format=".1f", title="Score"),
                      alt.Tooltip("gap:Q", format="+.1f", title=f"{country} vs average")],
         )
-        st.altair_chart((link + dots).properties(height=380), use_container_width=True)
+        st.altair_chart((link + dots).properties(height=380), width="stretch")
         members = model.groups(grouping)[g]
         st.caption(f"Topics sorted from where {country} trails the {g} average most (top) "
                    f"to where it leads most (bottom)."
@@ -397,10 +437,10 @@ with tab_reg:
         st.markdown(f"**Members of {g}**")
         st.dataframe(pd.DataFrame({"composite": within.round(2),
                                    "global rank": comp.rank(ascending=False, method="min")[within.index].astype(int)}),
-                     use_container_width=True)
+                     width="stretch")
 
     st.markdown("**All groups: average score by topic**")
-    st.dataframe(gt.round(1), use_container_width=True)
+    st.dataframe(gt.round(1), width="stretch")
     note = ("Neighbourhood groups are defined in this tool and only include economies covered by "
             "B-READY 2025 (e.g. Middle East here = Bahrain, Israel, Jordan, West Bank and Gaza). ")
     if grouping != "Neighbourhoods":
@@ -414,7 +454,7 @@ with tab_gap:
     gtopic = st.selectbox("Topic (blank = all)", ["All"] + list(TOPIC_SHEETS))
     n = st.slider("Rows", 5, 60, 25)
     rep = model.frontier_gap_report(country, None if gtopic == "All" else gtopic, top=n)
-    st.dataframe(rep, use_container_width=True, hide_index=True)
+    st.dataframe(rep, width="stretch", hide_index=True)
     st.caption(
         "Ceiling = this economy's own maximum points per indicator, taken from its 2025 "
         "B-READY profile (maxima differ by economy: missing survey data, no VAT, landlocked/"
@@ -425,9 +465,9 @@ with tab_gap:
 # --------------------------------------------------------------- data
 with tab_data:
     st.subheader("Indicator catalogue")
-    st.dataframe(model.indicator_catalogue(), use_container_width=True, hide_index=True)
+    st.dataframe(model.indicator_catalogue(), width="stretch", hide_index=True)
     if model.answers_path:
         st.subheader("Underlying question responses")
         at = st.selectbox("Topic ", list(TOPIC_SHEETS), key="ans_topic")
         ans = model.answers(at, country).astype({"Economy Response": str})   # mixed text/numbers
-        st.dataframe(ans, use_container_width=True, hide_index=True)
+        st.dataframe(ans, width="stretch", hide_index=True)

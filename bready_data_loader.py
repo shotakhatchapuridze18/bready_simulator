@@ -46,6 +46,14 @@ CORRECTIONS = {
     ("Trinidad And Tobago", "INTERNATIONAL TRADE", "III", "Total Time to Comply with Import Requirements"): _TT_IMPORT,
     ("Trinidad And Tobago", "INTERNATIONAL TRADE", "III", "Total Cost to Comply with Import Requirements"): _TT_IMPORT,
 }
+# 11 economies have no export data and no digital-order data, so the 40 points of those three indicators are
+# spread over the other four (25+25+5+5 = 60 points): the true maxima are 25/60 and 5/60 of 100. The profiles
+# print 40 / 40 / 10 / 10, which also adds up to 100, so a sum check does not reveal the error.
+# The published scores fit the corrected values exactly.
+NO_EXPORT_DATA = ["Angola", "Cabo Verde", "Chad", "Equatorial Guinea", "Papua New Guinea", "Seychelles",
+                  "Sierra Leone", "South Sudan", "Timor-Leste", "Tonga", "Vanuatu"]
+NO_EXPORT_MAX = {"Total Time to Comply with Import Requirements": 2500 / 60,
+                 "Total Cost to Comply with Import Requirements": 2500 / 60}   # the other two: 500 / 60
 TRUSTED_TRADER = "Availability of a Trusted Trader Program for Other Operators"
 
 
@@ -63,6 +71,10 @@ def fix_maxima(mx: pd.DataFrame) -> pd.DataFrame:
         hit = (mx.economy == e) & (mx.topic == t) & (mx.pillar == p) & (mx.name.str.strip() == n)
         assert hit.sum() == 1, (e, t, n)
         mx.loc[hit, "max"] = v
+    tr = ((mx.topic == "INTERNATIONAL TRADE") & (mx.pillar == "III") & (mx["max"] > 0)
+          & mx.economy.str.lower().isin([e.lower() for e in NO_EXPORT_DATA]))
+    assert tr.sum() == 4 * len(NO_EXPORT_DATA), tr.sum()
+    mx.loc[tr, "max"] = mx.loc[tr, "name"].str.strip().map(NO_EXPORT_MAX).fillna(500 / 60)
     mx["max_corrected"] = (mx["max"] - mx["max_printed"]).abs() > 1e-9
     mx["not_applicable"] = (mx["max"] == 0) & (mx["std_max"] > 0)
     return mx

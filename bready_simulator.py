@@ -17,25 +17,17 @@ The published hierarchy is strictly ADDITIVE at every level below the pillar:
     pillar            ->  mean ->  topic           (equal weights by default)
     topic             ->  mean ->  composite       (equal weights by default)
 
-This is verified on load: reconstructing each pillar from its indicator
-columns must reproduce the published pillar score. Because the tree is
-additive, a reform simulation is exact arithmetic, not an estimate.
+This is verified on load: every published subcategory, category, pillar and
+topic score is rebuilt from the indicators. The arithmetic from indicator to
+composite is exact. The size of a reform's effect on an indicator is an
+assumption of the user, and equal weights across topics are a choice of this
+tool: the World Bank publishes no overall economy score.
 
 Ceilings
 --------
-The dataset does not publish maximum attainable points per indicator. Two
-reference ceilings are derived instead:
-
-  * "frontier"  - the maximum value observed across the 101 economies.
-                  Empirically grounded and defensible: it is a level some
-                  economy has actually achieved. This is the DEFAULT.
-  * "handbook"  - user-supplied true maxima from the Methodology Handbook,
-                  passed via `set_ceilings()`. Use when available.
-
-Note that summing per-indicator frontier values can exceed 100 within a
-pillar, because point allocations inside some subcategories vary by economy
-context. Frontier ceilings are therefore applied per indicator, never summed
-to claim an attainable pillar total. `frontier_gap_report()` flags this.
+With the maxima CSV: each economy's own maximum per indicator, read from its
+2025 profile and corrected where the printed value is wrong. Without it: the
+best value observed across the 101 economies ("frontier").
 
 Author: built for PMCG
 Source: B-READY 2025 public data files, World Bank Group (CC BY 4.0)
@@ -261,28 +253,34 @@ class BReadyModel:
 
     # -------------------------------------------------- integrity
     def verify_additivity(self) -> pd.DataFrame:
-        """Reconstruct every pillar from its indicators and compare to published."""
+        """Rebuild every published subcategory, category, pillar and topic score from the indicators."""
         rows = []
         for topic in TOPIC_SHEETS:
-            f = self.frames[topic]
+            f, pillars = self.frames[topic], []
             for p in (1, 2, 3):
-                pub_col = self._cols(topic, "pillar", p)
                 ind = self._cols(topic, "indicator", p)
-                if not pub_col or not ind:
-                    continue
-                pub = f[pub_col[0].key]
-                rec = f[[c.key for c in ind]].sum(axis=1)
-                rows.append({
-                    "topic": topic,
-                    "pillar": p,
-                    "n_indicators": len(ind),
-                    "max_abs_error": float((rec - pub).abs().max()),
-                })
+                total = f[[c.key for c in ind]].sum(axis=1)
+                pillars.append(total)
+                err = [float((total - f[c.key]).abs().max()) for c in self._cols(topic, "pillar", p)]
+                for level, field_ in (("category", "category"), ("subcategory", "subcategory")):
+                    for c in self._cols(topic, level, p):
+                        name = getattr(c, field_) if level == "category" else c.label
+                        kids = [i.key for i in ind if (i.category == name if level == "category" else
+                                                       i.subcategory == c.subcategory and i.category == c.category)]
+                        if kids:
+                            err.append(float((f[kids].sum(axis=1) - f[c.key]).abs().max()))
+                rows.append({"topic": topic, "pillar": p, "n_indicators": len(ind), "max_abs_error": max(err)})
+            for c in self._cols(topic, "topic"):
+                rows.append({"topic": topic, "pillar": 0, "n_indicators": 0,
+                             "max_abs_error": float((sum(pillars) / 3 - f[c.key]).abs().max())})
         return pd.DataFrame(rows)
 
     # -------------------------------------------------- scoring
     def pillar_scores(self, overrides: Optional[Dict[tuple, float]] = None) -> pd.DataFrame:
-        """Economies x (topic, pillar) matrix of pillar scores, 0-100."""
+        """Economies x (topic, pillar) matrix of pillar scores, 0-100.
+
+        `overrides` changes an indicator for ALL economies. For a reform in one economy use simulate().
+        """
         overrides = overrides or {}
         out = {}
         for topic in TOPIC_SHEETS:
@@ -353,6 +351,17 @@ class BReadyModel:
             "rating": [self.rate(v, bands) for v in c.values],
         }, index=c.index)
 
+    def rank_range(self, draws: int = 5000, seed: int = 1) -> pd.DataFrame:
+        """5th-95th percentile of each economy's rank when topic and pillar weights vary around equal."""
+        rng = np.random.default_rng(seed)
+        ps = self.pillar_scores()
+        x = np.stack([ps[[(t, p) for t in TOPIC_SHEETS]].values for p in (1, 2, 3)], axis=2)   # economy, topic, pillar
+        tw, pw = rng.dirichlet(np.full(10, 10.0), draws), rng.dirichlet(np.full(3, 10.0), draws)
+        score = np.einsum("etp,dt,dp->de", x, tw, pw)
+        rank = (-score).argsort(axis=1).argsort(axis=1) + 1
+        low, high = np.percentile(rank, [5, 95], axis=0)
+        return pd.DataFrame({"low": np.floor(low), "high": np.ceil(high)}, index=ps.index)
+
     # -------------------------------------------------- simulation
     def simulate(self, scenario: Scenario, bands: Sequence = DEFAULT_BANDS,
                  topic_weights=None, pillar_weights=None) -> Dict:
@@ -372,6 +381,10 @@ class BReadyModel:
                      if c.level == "indicator" and c.label == label]
             if not match:
                 raise KeyError(f"No indicator '{label}' in topic '{topic}'.")
+            top = self.ceiling(e, topic, match[0])
+            if not -0.01 <= val <= top + 0.01:          # 0.01: values typed with two decimals
+                raise ValueError(f"{label}: {val:.2f} points is outside 0-{top:.2f} for {e}.")
+            val = min(top, max(0.0, val))
             sim_frames[topic].loc[e, match[0].key] = val
             touched.add(topic)
 
